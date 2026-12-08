@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+import fnmatch
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+USAGE = """usage: scripts/check [<commit>]   the samstack kit's pre-PR check of <commit>, HEAD by default
+runs every lint in scripts/lints over it, then each line of scripts/check-commands whose paths the change touches"""
+HERE = os.path.dirname(os.path.abspath(__file__))
+LINTS = os.path.join(HERE, "lints")
+HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@")
+
+
+def git(*args, given=None, check=True):
+    ran = subprocess.run(["git", "-c", "core.quotePath=false", *args], input=given, capture_output=True)
+    if ran.returncode != 0:
+        if not check:
+            return None
+        raise SystemExit(f"check: git {' '.join(args)} failed: {ran.stderr.decode('utf-8', 'replace').strip()}")
+    return ran.stdout.decode("utf-8", "surrogateescape")
+
+
+def lints():
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, LINTS)
+    found = []
+    for name in sorted(os.listdir(LINTS)):
+        if name.endswith(".py") and not name.startswith("_"):
+            spec = importlib.util.spec_from_file_location("lint_" + name[:-3].replace("-", "_"), os.path.join(LINTS, name))
+            lint = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(lint)
+            except SystemExit:
+                lint = None
+            if not all(hasattr(lint, part) for part in ("JUDGES", "wants", "problems")):
+                raise SystemExit(f"check: scripts/lints/{name} isn't a lint (JUDGES, wants, problems, PAST): move it out of scripts/lints")
+            found.append((name[:-3], lint))
+    if not found:
+        raise SystemExit(f"check: no lint in {LINTS}")
+    return found
+
+
+def base_of(commit):
+    for main in ("origin/HEAD", "origin/main", "origin/master"):
+        base = git("merge-base", main, commit, check=False)
+        if base:
+            return base.strip()
+    parent = git("rev-parse", "--verify", "-q", f"{commit}^", check=False)
+    return parent.strip() if parent else git("hash-object", "-t", "tree", os.devnull).strip()
+
+
+def tree(commit):
+    blobs = {}
+    for row in git("ls-tree", "-r", "-z", "--full-tree", commit).split("\0"):
+        if row:
+            meta, path = row.split("\t", 1)
+            mode, kind, oid = meta.split()
+            if kind == "blob" and mode != "120000":
+                blobs[path] = oid
+    return blobs
+
+
+def contents(blobs, paths):
+    oids = sorted({blobs[path] for path in paths})
+    ran = subprocess.run(["git", "cat-file", "--batch"], input="".join(oid + "\n" for oid in oids).encode(), capture_output=True, check=True)
+    out, at, found = ran.stdout, 0, {}
+    while at < len(out):
+        end = out.index(b"\n", at)
+        oid, _, size = out[at:end].decode().split()
+        found[oid] = out[end + 1:end + 1 + int(size)].decode("utf-8", "replace").replace("\r\n", "\n")
+        at = end + 2 + int(size)
+    return {path: found[blobs[path]] for path in paths}
+
+
+def added(base, commit):
+    lines, near, path, header = {}, {}, None, False
+    diff = git("diff", "--unified=0", "--text", "--no-textconv", "--find-renames", "--no-color", "--no-ext-diff",
+               "--src-prefix=a/", "--dst-prefix=b/", base, commit)
+    for line in diff.split("\n"):
+        if line.startswith("diff --git "):
+            path, header = None, True
+        elif header and line.startswith("+++ "):
+            name = line[4:].rstrip("\t")
+            if name.startswith('"'):
+                name = re.sub(r"\\(.)", r"\1", name[1:-1])
+            path = name[2:] if name.startswith("b/") else None
+        else:
+            hunk = HUNK.match(line)
+            if hunk:
+                header = False
+                if path:
+                    start, count = int(hunk.group(1)), int(hunk.group(2) or 1)
+                    new = range(start, start + count)
+                    lines.setdefault(path, set()).update(new)
+                    near.setdefault(path, set()).update(new if count else (start, start + 1))
+    return {"lines": lines, "near": near}
+
+
+def unproved(name, lint):
+    if not getattr(lint, "PAST", None):
+        return [f"scripts/lints/{name}.py: names no past mistake: give it PAST, the mistake it was made for and its fix"]
+    found = []
+    for label, bad, good in lint.PAST:
+        if not lint.problems(bad):
+            found.append(f"scripts/lints/{name}.py: passes the mistake in PAST {label}: make problems() catch it again")
+        if lint.problems(good):
+            found.append(f"scripts/lints/{name}.py: fails the fix in PAST {label}: make problems() pass it")
+    return found
+
+
+def linted(commit, base):
+    chosen, blobs, new = lints(), tree(commit), added(base, commit)
+    changed = set(git("diff", "--name-only", "--find-renames", "--diff-filter=d", "-z", base, commit).split("\0")) - {""}
+    touched = set(git("diff", "--name-only", "--no-renames", "-z", base, commit).split("\0")) - {""}
+    found = []
+    for name, lint in chosen:
+        found += unproved(name, lint)
+        judges = lint.JUDGES
+        paths = [path for path in blobs if lint.wants(path) and (judges == "tree" or path in changed)]
+        for path, line, message in sorted(lint.problems(contents(blobs, paths))):
+            if judges not in new or line in new[judges].get(path, ()):
+                found.append(f"{path}:{line}: [{name}] {message}")
+    return len(chosen), touched, found
+
+
+def commands(commit, changed):
+    text = git("show", f"{commit}:scripts/check-commands", check=False) or ""
+    chosen = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        if " :: " not in line:
+            raise SystemExit(f"scripts/check-commands:{number}: write it as `<path globs> :: <command>`")
+        globs, command = line.split(" :: ", 1)
+        if any(fnmatch.fnmatch(path, glob) for path in changed for glob in globs.split() for glob in (glob, glob.removeprefix("**/"))):
+            chosen.append(command)
+    return chosen
+
+
+def run(commit, base, chosen):
+    top = git("rev-parse", "--show-toplevel").strip()
+    here = git("rev-parse", "HEAD").strip() == commit and not git("status", "--porcelain", "--untracked-files=normal").strip()
+    scratch = None if here else tempfile.mkdtemp(prefix="check-")
+    at = top if here else os.path.join(scratch, "tree")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["CHECK_BASE"] = base
+    try:
+        if not here:
+            git("worktree", "add", "-q", "--detach", at, commit)
+        for command in chosen:
+            print(f"check: {command}", flush=True)
+            if subprocess.run(["/bin/sh", "-c", command], cwd=at, env=environment, stdin=subprocess.DEVNULL).returncode != 0:
+                raise SystemExit(f"check: failed: {command}")
+    finally:
+        if scratch:
+            git("worktree", "remove", "--force", at, check=False)
+            shutil.rmtree(scratch, ignore_errors=True)
+
+
+def main():
+    given = sys.argv[1:]
+    if len(given) > 1 or given[:1] in (["-h"], ["--help"]):
+        raise SystemExit(USAGE)
+    commit = git("rev-parse", "--verify", "--end-of-options", f"{given[0] if given else 'HEAD'}^{{commit}}").strip()
+    base = base_of(commit)
+    count, changed, found = linted(commit, base)
+    if found:
+        print("\n".join(found))
+        raise SystemExit(f"check: {len(found)} problems in {commit[:9]}")
+    chosen = commands(commit, changed)
+    if chosen:
+        run(commit, base, chosen)
+    print(f"check: {commit[:9]} passes {count} lints and {len(chosen)} commands")
+
+
+if __name__ == "__main__":
+    main()
